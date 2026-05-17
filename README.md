@@ -18,37 +18,28 @@ So your habit of "I'll just click Steam" becomes "I'll just go outside for twent
 - Python 3.11+
 - Administrator rights (needed to disable input devices and call `BlockInput`; you'll see one UAC prompt per launch)
 
-## Build
+## Install (one command)
 
 ```powershell
-git clone https://github.com/<your-user>/WalkInstead.git
+git clone https://github.com/MattPears1/WalkInstead.git
 cd WalkInstead
+.\install.ps1
+```
 
-# Steam's logo is a Valve trademark — fetch it yourself, we don't redistribute.
-Invoke-WebRequest "https://store.steampowered.com/favicon.ico" -OutFile steam.ico
+`install.ps1` does the entire setup: installs PyInstaller, builds the executable, deploys it to `%LOCALAPPDATA%\WalkInstead\`, and creates a desktop shortcut named "Steam" pointing at it. If you already had a Steam shortcut on your desktop, it's backed up to `Steam-real.lnk` first.
 
-pip install pyinstaller
+The build step fetches Valve's actual Steam favicon from [`https://store.steampowered.com/favicon.ico`](https://store.steampowered.com/favicon.ico) and embeds it in the executable — so the .exe really does carry the official Steam logo, straight from Valve's own server. We do not redistribute the icon in this repository (Valve trademark); your build downloads it fresh.
+
+For maximum effect, uninstall Steam entirely once you've replaced the shortcut. Then "I'll just play one match" requires going to Steam's website to download the installer first — friction you can feel.
+
+## Manual build (if you'd rather not run a script)
+
+```powershell
+python -m pip install pyinstaller
 python -m PyInstaller --clean --noconfirm Steam.spec
 ```
 
-The built executable is at `dist\Steam.exe`.
-
-## Install
-
-```powershell
-# Create the install directory and copy the exe
-New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\WalkInstead" | Out-Null
-Copy-Item .\dist\Steam.exe "$env:LOCALAPPDATA\WalkInstead\Steam.exe"
-
-# Create a desktop shortcut called "Steam" pointing at it
-$sh = New-Object -ComObject WScript.Shell
-$lnk = $sh.CreateShortcut("$env:USERPROFILE\Desktop\Steam.lnk")
-$lnk.TargetPath = "$env:LOCALAPPDATA\WalkInstead\Steam.exe"
-$lnk.IconLocation = "$env:LOCALAPPDATA\WalkInstead\Steam.exe,0"
-$lnk.Save()
-```
-
-For full effect, delete your real Steam desktop shortcut (or uninstall Steam) so the disguised one is your only option when you reach for it.
+The spec auto-downloads `steam.ico` on first build. Output is at `dist\Steam.exe`. Place it wherever you like and create your own shortcut.
 
 ## Use
 

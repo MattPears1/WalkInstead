@@ -1,4 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+import urllib.request
+
+ICON_URL = "https://store.steampowered.com/favicon.ico"
+ICON_PATH = "steam.ico"
+
+if not os.path.exists(ICON_PATH):
+    print(f"[Steam.spec] steam.ico not found — fetching from {ICON_URL}")
+    urllib.request.urlretrieve(ICON_URL, ICON_PATH)
+    print(f"[Steam.spec] Saved Valve's official Steam favicon to ./{ICON_PATH}")
 
 
 a = Analysis(

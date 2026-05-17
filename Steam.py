@@ -16,6 +16,7 @@ import ctypes
 import json
 import os
 import random
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -31,11 +32,14 @@ GRACE_SECONDS = 30
 
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "WalkInstead"
 LOCK_FILE = APP_DIR / "lock_until.txt"
+PERSISTED_DEVICES = APP_DIR / "disabled_devices.txt"
 
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "WalkInstead"
 TASKMGR_POLICY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Policies\System"
 TASKMGR_POLICY_NAME = "DisableTaskMgr"
+
+PS_CREATE_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 QUOTES = [
     "A short walk now buys clarity for the next hour.",
@@ -90,7 +94,7 @@ def _exe_path() -> str:
 def register_run_on_login() -> None:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as k:
-            winreg.SetValueEx(k, RUN_VALUE_NAME, 0, winreg.REG_SZ, f'"{_exe_path()}"')
+            winreg.SetValueEx(k, RUN_VALUE_NAME, 0, winreg.REG_SZ, f'"{_exe_path()}" --resume')
     except Exception:
         pass
 
@@ -123,6 +127,70 @@ def enable_task_manager() -> None:
                 winreg.DeleteValue(k, TASKMGR_POLICY_NAME)
             except FileNotFoundError:
                 pass
+    except Exception:
+        pass
+
+
+# ---------- Device disable (PnP-layer block; defeats Ctrl+Alt+Del) ----------
+
+def disable_input_devices() -> None:
+    """Disable every present Keyboard- and Mouse-class device.
+
+    Persists the InstanceIds so a later run can re-enable them even if this
+    process is killed before its own cleanup runs.
+    """
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    script = (
+        "$devs = Get-PnpDevice -PresentOnly -Class Keyboard,Mouse | "
+        "Where-Object { $_.Status -eq 'OK' };"
+        "$list = @();"
+        "foreach ($d in $devs) {"
+        "  try {"
+        "    Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop;"
+        "    $list += @{ id = $d.InstanceId; name = $d.FriendlyName }"
+        "  } catch { }"
+        "}"
+        "ConvertTo-Json -InputObject @($list) -Compress"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=30, creationflags=PS_CREATE_FLAGS,
+        )
+        out = (result.stdout or "").strip()
+        if out:
+            PERSISTED_DEVICES.write_text(out)
+    except Exception:
+        pass
+
+
+def enable_input_devices() -> None:
+    """Re-enable any devices previously recorded in PERSISTED_DEVICES."""
+    if not PERSISTED_DEVICES.exists():
+        return
+    try:
+        records = json.loads(PERSISTED_DEVICES.read_text())
+    except Exception:
+        records = []
+    if isinstance(records, dict):
+        records = [records]
+    ids = [r["id"] for r in records if isinstance(r, dict) and r.get("id")]
+    if ids:
+        quoted = ",".join("'" + i.replace("'", "''") + "'" for i in ids)
+        script = (
+            f"foreach ($id in @({quoted})) {{ try {{ "
+            f"Enable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction Stop "
+            f"}} catch {{ }} }}"
+        )
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=30, creationflags=PS_CREATE_FLAGS,
+            )
+        except Exception:
+            pass
+    try:
+        PERSISTED_DEVICES.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -383,6 +451,9 @@ class WalkInsteadOverlay:
         register_run_on_login()
         disable_task_manager()
         self.blocker.start()
+        # PowerShell call is slow (~1-2s); run async so the GUI stays responsive.
+        # BlockInput is already engaged, so input is blocked during the device-disable window.
+        threading.Thread(target=disable_input_devices, daemon=True).start()
 
     def _tick(self) -> None:
         now = datetime.now()
@@ -411,6 +482,7 @@ class WalkInsteadOverlay:
         try:
             self.blocker.stop()
         finally:
+            enable_input_devices()
             clear_lock()
             unregister_run_on_login()
             enable_task_manager()
@@ -429,8 +501,20 @@ class WalkInsteadOverlay:
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--no-block", action="store_true",
-                        help="Skip BlockInput/hooks/policy (for testing).")
+                        help="Skip BlockInput/hooks/policy/device-disable (for testing).")
+    parser.add_argument("--resume", action="store_true",
+                        help="Autorun entry-point: silently cleanup and exit if no active lockout.")
     args, _ = parser.parse_known_args()
+
+    # Defensive: if there's no active lockout, restore any persisted devices first
+    # so a prior crash mid-lock doesn't leave the user keyboardless.
+    if load_lock_end() is None:
+        enable_input_devices()
+        if args.resume:
+            # Autorun fired but lock already ended — clean up state and exit silently.
+            unregister_run_on_login()
+            enable_task_manager()
+            return
 
     WalkInsteadOverlay(no_block=args.no_block).run()
 

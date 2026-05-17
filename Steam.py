@@ -239,6 +239,19 @@ _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 _user32.BlockInput.argtypes = [wintypes.BOOL]
 _user32.BlockInput.restype = wintypes.BOOL
+_user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+_user32.SetWindowPos.restype = wintypes.BOOL
+_user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+_user32.GetAncestor.restype = wintypes.HWND
+
+HWND_TOPMOST = -1
+GA_ROOT = 2
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+TOPMOST_FLAGS = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
 
 
 class InputBlocker:
@@ -308,6 +321,7 @@ class WalkInsteadOverlay:
         self.timer_labels: list[tk.Label] = []
         self.grace_labels: list[tk.Label] = []
         self.confirmation_labels: list[tk.Label] = []
+        self.overlay_hwnds: list[int] = []
         self._quote = random.choice(QUOTES)
 
         existing = load_lock_end()
@@ -338,6 +352,7 @@ class WalkInsteadOverlay:
             register_run_on_login()
 
         self.root.after(50, self._tick)
+        self.root.after(50, self._enforce_topmost)
 
     def _make_overlay(self, x: int, y: int, w: int, h: int, is_primary: bool) -> None:
         top = tk.Toplevel(self.root)
@@ -348,6 +363,10 @@ class WalkInsteadOverlay:
         top.protocol("WM_DELETE_WINDOW", lambda: None)
         top.bind("<Alt-F4>", lambda e: "break")
         top.bind("<Escape>", lambda e: "break")
+        top.update_idletasks()
+        hwnd_id = top.winfo_id()
+        hwnd = _user32.GetAncestor(hwnd_id, GA_ROOT) or hwnd_id
+        self.overlay_hwnds.append(hwnd)
 
         container = tk.Frame(top, bg=self.BG)
         container.place(relx=0.5, rely=0.5, anchor="center")
@@ -454,6 +473,17 @@ class WalkInsteadOverlay:
         # PowerShell call is slow (~1-2s); run async so the GUI stays responsive.
         # BlockInput is already engaged, so input is blocked during the device-disable window.
         threading.Thread(target=disable_input_devices, daemon=True).start()
+
+    def _enforce_topmost(self) -> None:
+        """Re-assert HWND_TOPMOST so our overlays sit above any other topmost windows
+        (Electron pills, screen recorders, etc.). Re-runs every 100ms."""
+        for hwnd in self.overlay_hwnds:
+            if hwnd:
+                _user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, TOPMOST_FLAGS)
+        try:
+            self.root.after(100, self._enforce_topmost)
+        except tk.TclError:
+            pass
 
     def _tick(self) -> None:
         now = datetime.now()

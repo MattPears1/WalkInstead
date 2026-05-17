@@ -1,4 +1,14 @@
-"""WalkInstead — fake Steam icon. Setup screen, then multi-monitor lock with input blocked."""
+"""WalkInstead — Steam-icon lockout overlay.
+
+Launch -> fullscreen multi-monitor overlay covering every screen.
+30-second grace where you can change the lockout duration (10-240 min, default 20).
+After grace OR Enter: input box disappears, BlockInput + low-level hooks engage,
+Task Manager policy disables tskmgr, autorun re-launches on next sign-in.
+
+Lockfile persists across reboots so restarting doesn't escape.
+Ctrl+Alt+Del cannot be fully suppressed in user mode (kernel-reserved); the
+re-engagement loop closes the gap to ~100ms and Task Manager is policy-disabled.
+"""
 from __future__ import annotations
 
 import argparse
@@ -6,17 +16,26 @@ import ctypes
 import json
 import os
 import random
+import sys
+import threading
 import tkinter as tk
+import winreg
 from ctypes import wintypes
 from datetime import datetime, timedelta
 from pathlib import Path
 
 DEFAULT_MINUTES = 20
 MIN_MINUTES = 10
-SETUP_SECONDS = 30
+MAX_MINUTES = 240
+GRACE_SECONDS = 30
 
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "WalkInstead"
 LOCK_FILE = APP_DIR / "lock_until.txt"
+
+RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE_NAME = "WalkInstead"
+TASKMGR_POLICY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Policies\System"
+TASKMGR_POLICY_NAME = "DisableTaskMgr"
 
 QUOTES = [
     "A short walk now buys clarity for the next hour.",
@@ -61,6 +80,53 @@ def clear_lock() -> None:
         pass
 
 
+# ---------- Persistence: autorun + Task Manager policy ----------
+
+def _exe_path() -> str:
+    deployed = APP_DIR / "Steam.exe"
+    return str(deployed if deployed.exists() else sys.executable)
+
+
+def register_run_on_login() -> None:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, RUN_VALUE_NAME, 0, winreg.REG_SZ, f'"{_exe_path()}"')
+    except Exception:
+        pass
+
+
+def unregister_run_on_login() -> None:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as k:
+            try:
+                winreg.DeleteValue(k, RUN_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+    except Exception:
+        pass
+
+
+def disable_task_manager() -> None:
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, TASKMGR_POLICY_PATH, 0,
+                                winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, TASKMGR_POLICY_NAME, 0, winreg.REG_DWORD, 1)
+    except Exception:
+        pass
+
+
+def enable_task_manager() -> None:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, TASKMGR_POLICY_PATH, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            try:
+                winreg.DeleteValue(k, TASKMGR_POLICY_NAME)
+            except FileNotFoundError:
+                pass
+    except Exception:
+        pass
+
+
 # ---------- Monitor enumeration ----------
 
 class _RECT(ctypes.Structure):
@@ -84,7 +150,7 @@ def enumerate_monitors() -> list[tuple[int, int, int, int]]:
     return mons
 
 
-# ---------- Input blocking via low-level hooks ----------
+# ---------- Input blocking ----------
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -103,19 +169,21 @@ _user32.CallNextHookEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.WPARA
 _user32.CallNextHookEx.restype = wintypes.LPARAM
 _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+_user32.BlockInput.argtypes = [wintypes.BOOL]
+_user32.BlockInput.restype = wintypes.BOOL
 
 
 class InputBlocker:
-    """Swallows every keyboard and mouse event globally until stop() is called.
-
-    Ctrl+Alt+Del still works (kernel-reserved) — that's the only escape hatch.
-    """
+    """Layered block: BlockInput() + low-level hooks + 100ms re-engage loop."""
 
     def __init__(self) -> None:
         self._kb_handle = None
         self._ms_handle = None
         self._kb_cb = _HookProc(self._proc)
         self._ms_cb = _HookProc(self._proc)
+        self._active = False
+        self._reblock_stop = threading.Event()
+        self._reblock_thread: threading.Thread | None = None
 
     @staticmethod
     def _proc(nCode, wParam, lParam):
@@ -124,11 +192,31 @@ class InputBlocker:
         return _user32.CallNextHookEx(None, nCode, wParam, lParam)
 
     def start(self) -> None:
+        if self._active:
+            return
         hmod = _kernel32.GetModuleHandleW(None)
         self._kb_handle = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_cb, hmod, 0)
         self._ms_handle = _user32.SetWindowsHookExW(WH_MOUSE_LL, self._ms_cb, hmod, 0)
+        _user32.BlockInput(True)
+        self._active = True
+        self._reblock_stop.clear()
+        self._reblock_thread = threading.Thread(target=self._reblock_loop, daemon=True)
+        self._reblock_thread.start()
+
+    def _reblock_loop(self) -> None:
+        while not self._reblock_stop.is_set():
+            if self._active:
+                _user32.BlockInput(True)
+            self._reblock_stop.wait(0.1)
 
     def stop(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        self._reblock_stop.set()
+        if self._reblock_thread is not None:
+            self._reblock_thread.join(timeout=1)
+        _user32.BlockInput(False)
         if self._kb_handle:
             _user32.UnhookWindowsHookEx(self._kb_handle)
             self._kb_handle = None
@@ -137,186 +225,214 @@ class InputBlocker:
             self._ms_handle = None
 
 
-# ---------- Setup window ----------
+# ---------- Overlay ----------
 
-class SetupWindow:
+class WalkInsteadOverlay:
     BG = "#0b1217"
     FG = "#e8eef3"
     FG_DIM = "#a8b8c4"
     ACCENT = "#66e3a8"
 
-    def __init__(self) -> None:
-        self.result: int | None = None
-        self._submitted = False
+    def __init__(self, no_block: bool = False) -> None:
+        self.no_block = no_block
+        self.entry: tk.Entry | None = None
+        self.input_frame: tk.Frame | None = None
+        self.timer_labels: list[tk.Label] = []
+        self.grace_labels: list[tk.Label] = []
+        self.confirmation_labels: list[tk.Label] = []
+        self._quote = random.choice(QUOTES)
 
-        self.root = tk.Tk()
-        self.root.title("Walk Instead")
-        self.root.configure(bg=self.BG)
-        self.root.attributes("-topmost", True)
+        existing = load_lock_end()
+        if existing:
+            self.phase = "locked"
+            self.end = existing
+            self.grace_until: datetime | None = None
+        else:
+            self.phase = "grace"
+            self.grace_until = datetime.now() + timedelta(seconds=GRACE_SECONDS)
+            self.end = datetime.now() + timedelta(minutes=DEFAULT_MINUTES)
 
-        w, h = 720, 520
-        self.root.update_idletasks()
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        self.root.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        self.blocker = InputBlocker()
 
-        tk.Label(self.root, text="Walk Instead", fg=self.FG, bg=self.BG,
-                 font=("Segoe UI", 36, "bold")).pack(pady=(40, 8))
-
-        tk.Label(self.root, text=f"“{random.choice(QUOTES)}”",
-                 fg=self.FG_DIM, bg=self.BG, wraplength=620, justify="center",
-                 font=("Segoe UI", 14, "italic")).pack(pady=(0, 30))
-
-        tk.Label(self.root,
-                 text=f"How many minutes?  (min {MIN_MINUTES}, default {DEFAULT_MINUTES})",
-                 fg=self.FG_DIM, bg=self.BG, font=("Segoe UI", 13)).pack()
-
-        self.entry = tk.Entry(self.root, font=("Segoe UI", 28), justify="center", width=6,
-                              bg="#162028", fg=self.FG, insertbackground=self.FG, relief="flat")
-        self.entry.pack(pady=12, ipady=6)
-        self.entry.insert(0, str(DEFAULT_MINUTES))
-        self.entry.select_range(0, tk.END)
-        self.entry.focus_force()
-        self.entry.bind("<Return>", lambda e: self._submit())
-        self.entry.bind("<KP_Enter>", lambda e: self._submit())
-
-        tk.Button(self.root, text="Start now", command=self._submit,
-                  bg=self.ACCENT, fg=self.BG, font=("Segoe UI", 14, "bold"),
-                  relief="flat", activebackground="#88f0c0", padx=24, pady=8).pack(pady=8)
-
-        self.countdown = tk.Label(self.root, text="", fg=self.ACCENT, bg=self.BG,
-                                  font=("Segoe UI", 12))
-        self.countdown.pack(pady=(18, 0))
-
-        tk.Label(self.root, text="Close this window to cancel.",
-                 fg="#54626d", bg=self.BG, font=("Segoe UI", 10)).pack(side="bottom", pady=10)
-
-        self.root.protocol("WM_DELETE_WINDOW", self._cancel)
-        self.deadline = datetime.now() + timedelta(seconds=SETUP_SECONDS)
-        self._tick()
-
-    def _tick(self) -> None:
-        if self._submitted:
-            return
-        remaining = (self.deadline - datetime.now()).total_seconds()
-        if remaining <= 0:
-            self._submit()
-            return
-        self.countdown.configure(
-            text=f"Locking in {int(remaining)}s — edit the number above or wait."
-        )
-        self.root.after(250, self._tick)
-
-    def _submit(self) -> None:
-        if self._submitted:
-            return
-        self._submitted = True
-        raw = self.entry.get().strip()
-        try:
-            minutes = int(raw) if raw else DEFAULT_MINUTES
-        except ValueError:
-            minutes = DEFAULT_MINUTES
-        self.result = max(MIN_MINUTES, minutes)
-        self.root.destroy()
-
-    def _cancel(self) -> None:
-        self._submitted = True
-        self.result = None
-        self.root.destroy()
-
-    def run(self) -> int | None:
-        self.root.mainloop()
-        return self.result
-
-
-# ---------- Lock overlay ----------
-
-class LockOverlay:
-    BG = "#0b1217"
-    FG_TITLE = "#e8eef3"
-    FG_MSG = "#a8b8c4"
-    FG_TIMER = "#66e3a8"
-
-    def __init__(self, end: datetime) -> None:
-        self.end = end
         self.root = tk.Tk()
         self.root.withdraw()
-        self.timer_labels: list[tk.Label] = []
 
-        mons = enumerate_monitors() or [(0, 0, self.root.winfo_screenwidth(),
-                                          self.root.winfo_screenheight())]
-        for x, y, w, h in mons:
-            self._make_overlay(x, y, w, h)
-        self._tick()
+        mons = enumerate_monitors() or [
+            (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        ]
+        primary_idx = next((i for i, m in enumerate(mons) if m[0] == 0 and m[1] == 0), 0)
+        for i, (x, y, w, h) in enumerate(mons):
+            self._make_overlay(x, y, w, h, is_primary=(i == primary_idx))
 
-    def _make_overlay(self, x: int, y: int, w: int, h: int) -> None:
+        if self.phase == "locked":
+            self._activate_lock()
+        else:
+            register_run_on_login()
+
+        self.root.after(50, self._tick)
+
+    def _make_overlay(self, x: int, y: int, w: int, h: int, is_primary: bool) -> None:
         top = tk.Toplevel(self.root)
         top.overrideredirect(True)
         top.geometry(f"{w}x{h}+{x}+{y}")
         top.configure(bg=self.BG)
         top.attributes("-topmost", True)
         top.protocol("WM_DELETE_WINDOW", lambda: None)
+        top.bind("<Alt-F4>", lambda e: "break")
+        top.bind("<Escape>", lambda e: "break")
 
         container = tk.Frame(top, bg=self.BG)
         container.place(relx=0.5, rely=0.5, anchor="center")
 
-        tk.Label(container, text="WALK INSTEAD",
-                 fg=self.FG_TITLE, bg=self.BG,
-                 font=("Segoe UI", 48, "bold")).pack(pady=(0, 16))
-        tk.Label(container, text="Keyboard and mouse are disabled.\nGo for a walk.",
-                 fg=self.FG_MSG, bg=self.BG, justify="center",
-                 font=("Segoe UI", 20)).pack(pady=(0, 32))
+        tk.Label(container, text="WALK INSTEAD", fg=self.FG, bg=self.BG,
+                 font=("Segoe UI", 64, "bold")).pack(pady=(0, 12))
 
-        timer = tk.Label(container, text="--:--",
-                         fg=self.FG_TIMER, bg=self.BG,
-                         font=("Consolas", 72, "bold"))
-        timer.pack()
+        tk.Label(container, text=f"“{self._quote}”",
+                 fg=self.FG_DIM, bg=self.BG, wraplength=900, justify="center",
+                 font=("Segoe UI", 20, "italic")).pack(pady=(0, 36))
+
+        timer = tk.Label(container, text="--:--", fg=self.ACCENT, bg=self.BG,
+                         font=("Consolas", 96, "bold"))
+        timer.pack(pady=(0, 24))
         self.timer_labels.append(timer)
 
-    def _tick(self) -> None:
-        total = int((self.end - datetime.now()).total_seconds())
-        if total <= 0:
-            clear_lock()
-            self.root.destroy()
+        if is_primary and self.phase == "grace":
+            self.input_frame = tk.Frame(container, bg=self.BG)
+            self.input_frame.pack(pady=(0, 16))
+
+            tk.Label(self.input_frame,
+                     text=f"Change lockout ({MIN_MINUTES}–{MAX_MINUTES} min):",
+                     fg=self.FG_DIM, bg=self.BG, font=("Segoe UI", 14)).pack()
+
+            row = tk.Frame(self.input_frame, bg=self.BG)
+            row.pack(pady=8)
+
+            self.entry = tk.Entry(row, font=("Segoe UI", 28), justify="center", width=6,
+                                  bg="#162028", fg=self.FG, insertbackground=self.FG,
+                                  relief="flat")
+            self.entry.pack(side="left", padx=6, ipady=8)
+            self.entry.insert(0, str(DEFAULT_MINUTES))
+            self.entry.select_range(0, tk.END)
+            self.entry.focus_force()
+            self.entry.bind("<Return>", lambda e: self._submit())
+            self.entry.bind("<KP_Enter>", lambda e: self._submit())
+            self.entry.bind("<KeyRelease>", lambda e: self._rebase_preview())
+
+            tk.Button(row, text="Lock now", command=self._submit,
+                      bg=self.ACCENT, fg=self.BG, font=("Segoe UI", 14, "bold"),
+                      relief="flat", activebackground="#88f0c0",
+                      padx=24, pady=6).pack(side="left", padx=8)
+
+            grace = tk.Label(self.input_frame, text="",
+                             fg="#54626d", bg=self.BG, font=("Segoe UI", 11))
+            grace.pack(pady=(8, 0))
+            self.grace_labels.append(grace)
+
+        confirm = tk.Label(container, text="", fg=self.FG_DIM, bg=self.BG,
+                           font=("Segoe UI", 16), justify="center")
+        confirm.pack()
+        self.confirmation_labels.append(confirm)
+
+    def _parse_minutes(self) -> int:
+        raw = self.entry.get().strip() if self.entry else ""
+        try:
+            v = int(raw) if raw else DEFAULT_MINUTES
+        except ValueError:
+            v = DEFAULT_MINUTES
+        return max(MIN_MINUTES, min(MAX_MINUTES, v))
+
+    def _rebase_preview(self) -> None:
+        if self.phase != "grace" or self.entry is None:
             return
-        mm, ss = divmod(total, 60)
+        raw = self.entry.get().strip()
+        if not raw:
+            v = DEFAULT_MINUTES
+        else:
+            try:
+                v = int(raw)
+            except ValueError:
+                return
+        v = max(MIN_MINUTES, min(MAX_MINUTES, v))
+        self.end = datetime.now() + timedelta(minutes=v)
+
+    def _submit(self) -> None:
+        if self.phase != "grace":
+            return
+        self._finalize(self._parse_minutes())
+
+    def _finalize(self, minutes: int) -> None:
+        if self.no_block:
+            self.end = datetime.now() + timedelta(minutes=minutes)
+        else:
+            self.end = write_lock_end(minutes)
+        self.phase = "locked"
+
+        if self.input_frame is not None:
+            self.input_frame.destroy()
+            self.input_frame = None
+            self.entry = None
+
+        for lbl in self.confirmation_labels:
+            lbl.configure(text=f"Locked for {minutes} minutes.\nKeyboard and mouse disabled.")
+
+        self._activate_lock()
+
+    def _activate_lock(self) -> None:
+        if self.no_block:
+            return
+        register_run_on_login()
+        disable_task_manager()
+        self.blocker.start()
+
+    def _tick(self) -> None:
+        now = datetime.now()
+
+        if self.phase == "grace" and self.grace_until is not None:
+            grace_left = (self.grace_until - now).total_seconds()
+            if grace_left <= 0:
+                self._finalize(self._parse_minutes())
+            else:
+                txt = f"Input locks in {int(grace_left) + 1}s — press Enter to lock in now."
+                for lbl in self.grace_labels:
+                    lbl.configure(text=txt)
+
+        remaining = int((self.end - now).total_seconds())
+        if remaining <= 0:
+            self._shutdown()
+            return
+        mm, ss = divmod(max(0, remaining), 60)
         text = f"{mm:02d}:{ss:02d}"
         for lbl in self.timer_labels:
             lbl.configure(text=text)
-        self.root.after(500, self._tick)
+
+        self.root.after(250, self._tick)
+
+    def _shutdown(self) -> None:
+        try:
+            self.blocker.stop()
+        finally:
+            clear_lock()
+            unregister_run_on_login()
+            enable_task_manager()
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
 
     def run(self) -> None:
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self._shutdown()
 
-
-# ---------- Entry ----------
 
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--minutes", type=int, default=None,
-                        help="Skip setup screen and lock for this many minutes (still clamped to min).")
     parser.add_argument("--no-block", action="store_true",
-                        help="Skip keyboard/mouse blocking (for testing).")
+                        help="Skip BlockInput/hooks/policy (for testing).")
     args, _ = parser.parse_known_args()
 
-    end = load_lock_end()
-    if end is None:
-        if args.minutes is not None:
-            minutes = max(MIN_MINUTES, args.minutes)
-        else:
-            chosen = SetupWindow().run()
-            if chosen is None:
-                return
-            minutes = chosen
-        end = write_lock_end(minutes)
-
-    blocker = InputBlocker() if not args.no_block else None
-    if blocker:
-        blocker.start()
-    try:
-        LockOverlay(end).run()
-    finally:
-        if blocker:
-            blocker.stop()
+    WalkInsteadOverlay(no_block=args.no_block).run()
 
 
 if __name__ == "__main__":

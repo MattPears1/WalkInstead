@@ -25,8 +25,8 @@ from ctypes import wintypes
 from datetime import datetime, timedelta
 from pathlib import Path
 
-DEFAULT_MINUTES = 1
-MIN_MINUTES = 1
+DEFAULT_MINUTES = 20
+MIN_MINUTES = 10
 MAX_MINUTES = 240
 GRACE_SECONDS = 30
 

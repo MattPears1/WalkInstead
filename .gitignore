@@ -3,3 +3,5 @@ dist/
 __pycache__/
 *.pyc
 *.spec~
+# Steam logo is a Valve trademark; fetched at build time, not redistributed.
+steam.ico
